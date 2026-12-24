@@ -1,0 +1,9 @@
+node_modules/
+.env
+data/properties-cache.json
+server/.lumark-config.json
+server/.servicios-config.json
+server/.redes-config.json
+server/.asesores-config.json
+wordpress-themes/
+*.zip
