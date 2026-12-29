@@ -770,6 +770,8 @@ document.getElementById('contact-form')?.addEventListener('submit', async (event
   const status = form.querySelector('.form-status');
   status.textContent = 'Enviando solicitud...';
   const payload = Object.fromEntries(new FormData(form).entries());
+  // De qué campaña llegó la visita (origen.js).
+  payload.tracking = window.ArveoOrigen?.datos() ?? null;
   try {
     const res = await fetch('/api/contacto', {
       method: 'POST',

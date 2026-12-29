@@ -478,7 +478,8 @@ app.post('/api/contacto', async (req, res) => {
     tipoCredito,
     presupuesto,
     zonaInteres,
-    detalleAsesoria
+    detalleAsesoria,
+    tracking
   } = req.body || {};
 
   const isServicios = tipoFormulario === 'servicios' || Boolean(detalleAsesoria);
@@ -498,7 +499,9 @@ app.post('/api/contacto', async (req, res) => {
       creditType: isServicios ? '' : (tipoCredito || ''),
       budget: isServicios ? '' : (presupuesto || ''),
       zoneOfInterest: isServicios ? '' : (zonaInteres || ''),
-      source: isServicios ? 'landing-asesoria-gratuita' : 'landing-grupo-eleva'
+      source: isServicios ? 'landing-asesoria-gratuita' : 'landing-grupo-eleva',
+      // El CRM valida cada dato y descarta lo que no conoce.
+      tracking: tracking && typeof tracking === 'object' ? tracking : null
     };
     const headers = {
       'Content-Type': 'application/json',
