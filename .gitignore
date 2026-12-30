@@ -7,3 +7,4 @@ server/.redes-config.json
 server/.asesores-config.json
 wordpress-themes/
 *.zip
+server/.leads-pendientes.json*
