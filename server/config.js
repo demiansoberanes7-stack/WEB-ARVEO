@@ -22,7 +22,10 @@ export const config = {
   },
   cacheFile: process.env.CACHE_FILE || './data/properties-cache.json',
   cacheTtlSeconds: number('CACHE_TTL_SECONDS', 300),
-  syncToken: process.env.SYNC_TOKEN || ''
+  syncToken: process.env.SYNC_TOKEN || '',
+  panelPassword: process.env.PANEL_PASSWORD || '',
+  // Lo que se guarda desde el panel y las solicitudes en espera.
+  dataDir: process.env.DATA_DIR || ''
 };
 
 export function assertDoorConfig() {

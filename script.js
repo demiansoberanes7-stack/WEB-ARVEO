@@ -764,25 +764,58 @@ if (mapToggleBtn && zoneDrawer) {
   });
 }
 
+const CRM_URL = 'https://lumarketing.digital';
+
+/** Con servidor propio, él la manda al CRM y la guarda si no contesta. Sin servidor (GitHub Pages), va directo. */
+async function enviarSolicitud(datos) {
+  const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const propio = await post('/api/contacto', datos).catch(() => null);
+  if (propio?.headers.get('content-type')?.includes('json')) {
+    return { ok: propio.ok, revisar: propio.status === 400 || propio.status === 422, mensaje: (await propio.json().catch(() => ({}))).message };
+  }
+  const servicios = datos.tipoFormulario === 'servicios' || Boolean(datos.detalleAsesoria);
+  const directo = await post(`${CRM_URL}/api/lumark-connect/v1/site/leads`, {
+    name: datos.nombre, phone: datos.telefono, email: datos.correo || '',
+    leadType: servicios ? 'asesoria_gratuita' : 'propiedad',
+    notes: datos.detalleAsesoria || datos.mensaje || '',
+    creditType: datos.tipoCredito || '', budget: datos.presupuesto || '', zoneOfInterest: datos.zonaInteres || '',
+    source: servicios ? 'landing-asesoria-gratuita' : 'landing-arveo',
+    requestId: datos.requestId, tracking: datos.tracking
+  });
+  return { ok: directo.ok, revisar: directo.status === 422, mensaje: directo.status === 422 ? 'Revisa tu nombre, tu número y tu correo.' : undefined };
+}
+
 document.getElementById('contact-form')?.addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const status = form.querySelector('.form-status');
+  const boton = form.querySelector('[type="submit"]');
+  if (boton.disabled) return;
+  boton.disabled = true;
   status.textContent = 'Enviando solicitud...';
-  const payload = Object.fromEntries(new FormData(form).entries());
-  try {
-    const res = await fetch('/api/contacto', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    status.textContent = data.message || 'Gracias. Tu solicitud ha sido enviada.';
-    if (res.ok) form.reset();
-  } catch {
-    status.textContent = 'Gracias. Tu mensaje ha sido enviado.';
+  // El mismo número si vuelve a intentarlo: así el CRM no la repite.
+  form.dataset.envio ||= `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const datos = { ...Object.fromEntries(new FormData(form).entries()), requestId: form.dataset.envio, tracking: window.ArveoOrigen?.datos() ?? null };
+  const resultado = await enviarSolicitud(datos).catch(() => ({ ok: false }));
+  boton.disabled = false;
+  if (resultado.ok) {
+    status.textContent = resultado.mensaje || 'Gracias. Recibimos tu solicitud y un asesor te contactará.';
+    delete form.dataset.envio;
     form.reset();
+    return;
   }
+  if (resultado.revisar) {
+    status.textContent = resultado.mensaje || 'Revisa tus datos.';
+    return;
+  }
+  // No se borra lo escrito ni se dan las gracias por algo que no llegó.
+  status.textContent = 'No pudimos enviar tu solicitud. Inténtalo de nuevo o ';
+  const whatsapp = document.createElement('a');
+  whatsapp.href = 'https://wa.link/3eb1xh';
+  whatsapp.target = '_blank';
+  whatsapp.rel = 'noreferrer';
+  whatsapp.textContent = 'escríbenos por WhatsApp';
+  status.append(whatsapp, '.');
 });
 
 // 9. Barra de progreso de scroll y animaciones globales (Scroll Reveal)

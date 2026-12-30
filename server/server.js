@@ -8,13 +8,20 @@ import { config } from './config.js';
 import { doorClient, extractItems } from './doorClient.js';
 import { mapDoorProperties } from './propertyMapper.js';
 import { isFresh, readCache, writeCache } from './cache.js';
+import { contentSecurityPolicy } from './csp.js';
+import { createLeadInbox } from './leads.js';
+import { panelAuth } from './panelAuth.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const app = express();
 app.disable('x-powered-by');
-app.use(helmet({ crossOriginResourcePolicy: false }));
+app.use(helmet({ crossOriginResourcePolicy: false, contentSecurityPolicy: contentSecurityPolicy(root) }));
 app.use(express.json({ limit: '20kb' }));
-app.use('/api', rateLimit({ windowMs: 60_000, limit: 100, standardHeaders: 'draft-7', legacyHeaders: false }));
+app.use(['/api', '/integracion', '/integracion.html'], rateLimit({ windowMs: 60_000, limit: 100, standardHeaders: 'draft-7', legacyHeaders: false }));
+
+// Todo lo que cambia el sitio, y el estado de la conexión, piden la contraseña del panel.
+const requirePanel = panelAuth(config.panelPassword);
+app.use(['/integracion', '/integracion.html', '/api/integracion'], requirePanel);
 
 async function getProperties() {
   const cache = await readCache();
@@ -78,10 +85,11 @@ app.post('/api/admin/sync', async (req, res) => {
   }
 });
 
-const lumarkConfigPath = path.join(root, 'server', '.lumark-config.json');
-const serviciosConfigPath = path.join(root, 'server', '.servicios-config.json');
-const redesConfigPath = path.join(root, 'server', '.redes-config.json');
-const asesoresConfigPath = path.join(root, 'server', '.asesores-config.json');
+const dataDir = config.dataDir ? path.resolve(config.dataDir) : path.join(root, 'server');
+const lumarkConfigPath = path.join(dataDir, '.lumark-config.json');
+const serviciosConfigPath = path.join(dataDir, '.servicios-config.json');
+const redesConfigPath = path.join(dataDir, '.redes-config.json');
+const asesoresConfigPath = path.join(dataDir, '.asesores-config.json');
 
 const defaultAsesores = [
   {
@@ -221,8 +229,17 @@ async function readLumarkConfig() {
 }
 
 async function writeLumarkConfig(data) {
+  await fs.mkdir(dataDir, { recursive: true });
   await fs.writeFile(lumarkConfigPath, JSON.stringify(data, null, 2));
 }
+
+const leadInbox = createLeadInbox({
+  file: path.join(dataDir, '.leads-pendientes.json'),
+  readConfig: async () => ({ ...(await readLumarkConfig()), siteOrigin: config.publicOrigin })
+});
+const retryLeads = () => leadInbox.retry()
+  .then(sent => { if (sent) console.log(`Solicitudes en espera enviadas al CRM: ${sent}`); })
+  .catch(error => console.error('Solicitudes en espera:', error.message));
 
 function normalizePropertyItem(item, idx, fallbackInstance = {}) {
   const instanceId = item.instanceId || item.instanciaId || fallbackInstance.id || 'default';
@@ -318,6 +335,7 @@ app.get('/api/integracion', async (_req, res) => {
   const key = cfg.channelKey || cfg.channelHash || cfg.apiKey || '';
   const hasPassword = Boolean(cfg.channelPassword);
   res.json({
+    leads: await leadInbox.summary().catch(() => null),
     connected: Boolean(cfg.connected),
     crmUrl: cfg.crmUrl || '',
     hasHash: Boolean(key),
@@ -372,6 +390,7 @@ app.post('/api/integracion/connect', async (req, res) => {
     instances,
     items
   });
+  void retryLeads();
   res.json({ ok: true, message, totalInstances: instances.length, totalItems: items.length, instances });
 });
 
@@ -470,78 +489,42 @@ app.get('/api/equipo', async (_req, res) => {
 });
 
 app.post('/api/contacto', async (req, res) => {
-  const {
-    tipoFormulario,
-    nombre,
-    telefono,
-    correo,
-    tipoCredito,
-    presupuesto,
-    zonaInteres,
-    detalleAsesoria
-  } = req.body || {};
-
+  const { tipoFormulario, nombre, telefono, correo, mensaje, tipoCredito, presupuesto, zonaInteres, detalleAsesoria, tracking, requestId } = req.body || {};
   const isServicios = tipoFormulario === 'servicios' || Boolean(detalleAsesoria);
-  if (!nombre || (!telefono && !correo)) {
-    return res.status(400).json({ message: 'Nombre y número de contacto son obligatorios.' });
-  }
+  if (!nombre || !telefono) return res.status(400).json({ message: 'Escribe tu nombre y tu número de contacto.' });
 
-  const cfg = await readLumarkConfig();
-  const key = cfg.channelKey || cfg.channelHash || cfg.apiKey;
-  if (cfg.connected && cfg.crmUrl && key) {
-    const leadPayload = {
+  try {
+    const result = await leadInbox.receive({
+      requestId: /^[\w-]{8,128}$/.test(requestId) ? requestId : undefined,
       name: nombre,
-      phone: telefono || '',
+      phone: telefono,
       email: correo || '',
       leadType: isServicios ? 'asesoria_gratuita' : 'propiedad',
-      notes: isServicios ? (detalleAsesoria || '') : '',
+      notes: detalleAsesoria || mensaje || '',
       creditType: isServicios ? '' : (tipoCredito || ''),
       budget: isServicios ? '' : (presupuesto || ''),
       zoneOfInterest: isServicios ? '' : (zonaInteres || ''),
-      source: isServicios ? 'landing-asesoria-gratuita' : 'landing-grupo-eleva'
-    };
-    const headers = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${key}`,
-      'x-channel-key': key,
-      'x-channel-password': cfg.channelPassword || '',
-      'x-site-origin': config.publicOrigin || ''
-    };
-
-    try {
-      let r = await fetch(`${cfg.crmUrl}/api/lumark-connect/v1/clients`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(leadPayload),
-        signal: AbortSignal.timeout(8000)
-      });
-      if (r.status === 404) {
-        r = await fetch(`${cfg.crmUrl}/api/lumark-connect/v1/contacts`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(leadPayload),
-          signal: AbortSignal.timeout(8000)
-        });
-      }
-      if (r.ok) {
-        return res.json({
-          ok: true,
-          synced: true,
-          message: 'Gracias. Tu registro quedó guardado automáticamente en nuestro CRM.'
-        });
-      }
-    } catch { /* fallback to local confirmation */ }
+      source: isServicios ? 'landing-asesoria-gratuita' : 'landing-arveo',
+      // El CRM valida cada dato y descarta lo que no conoce.
+      tracking: tracking && typeof tracking === 'object' ? tracking : null
+    });
+    if (result === 'invalid') return res.status(422).json({ message: 'Revisa tu nombre, tu número y tu correo.' });
+    if (result === 'full') throw new Error('demasiadas solicitudes en espera');
+    res.json({ ok: true, synced: result === 'sent', message: 'Gracias. Recibimos tu solicitud y un asesor te contactará.' });
+  } catch (error) {
+    console.error('POST /api/contacto: la solicitud no se pudo guardar:', error.message);
+    res.status(503).json({ message: 'No pudimos recibir tu solicitud.' });
   }
-  res.json({ ok: true, synced: false, message: 'Gracias. Tu solicitud fue recibida y un asesor te contactará.' });
 });
 
 app.get('/api/servicios', async (_req, res) => {
   res.json({ data: await readServicios() });
 });
 
-app.post('/api/servicios', async (req, res) => {
+app.post('/api/servicios', requirePanel, async (req, res) => {
   const items = Array.isArray(req.body?.servicios) ? req.body.servicios : null;
   if (!items) return res.status(400).json({ message: 'Formato inválido de servicios.' });
+  await fs.mkdir(dataDir, { recursive: true });
   await fs.writeFile(serviciosConfigPath, JSON.stringify(items, null, 2));
   res.json({ ok: true, message: `Catálogo guardado (${items.length} servicios).`, data: items });
 });
@@ -550,7 +533,7 @@ app.get('/api/redes', async (_req, res) => {
   res.json({ data: await readRedes() });
 });
 
-app.post('/api/redes', async (req, res) => {
+app.post('/api/redes', requirePanel, async (req, res) => {
   const items = Array.isArray(req.body?.redes) ? req.body.redes : null;
   if (!items) return res.status(400).json({ message: 'Formato inválido de redes sociales.' });
   const cleaned = items
@@ -560,6 +543,7 @@ app.post('/api/redes', async (req, res) => {
       url: String(r.url || '').trim()
     }))
     .filter(r => r.nombre);
+  await fs.mkdir(dataDir, { recursive: true });
   await fs.writeFile(redesConfigPath, JSON.stringify(cleaned, null, 2));
   res.json({ ok: true, message: `Redes sociales guardadas (${cleaned.filter(r => r.url).length} activas).`, data: cleaned });
 });
@@ -568,7 +552,7 @@ app.get('/api/asesores', async (_req, res) => {
   res.json({ data: await readAsesores() });
 });
 
-app.post('/api/asesores', async (req, res) => {
+app.post('/api/asesores', requirePanel, async (req, res) => {
   const items = Array.isArray(req.body?.asesores) ? req.body.asesores : null;
   if (!items) return res.status(400).json({ message: 'Formato inválido de asesores.' });
   const cleaned = items
@@ -580,10 +564,23 @@ app.post('/api/asesores', async (req, res) => {
       texto: String(a.texto || '').trim()
     }))
     .filter(a => a.nombre || a.texto);
+  await fs.mkdir(dataDir, { recursive: true });
   await fs.writeFile(asesoresConfigPath, JSON.stringify(cleaned, null, 2));
   res.json({ ok: true, message: `Asesores guardados (${cleaned.length} plantillas).`, data: cleaned });
 });
 
+// El código y los datos del servidor viven junto a las páginas, pero no son páginas.
+app.use((req, res, next) => {
+  let target;
+  try { target = path.posix.normalize(decodeURIComponent(req.path)); } catch { return res.status(400).end(); }
+  if (/^\/+(server|data|tests|node_modules|package(-lock)?\.json)(\/|$)/i.test(target)) return res.status(404).end();
+  next();
+});
 app.use(express.static(root, { extensions: ['html'] }));
 app.use((error, req, res, next) => { console.error('Unhandled error:', error.message); res.status(500).json({ error: 'Error interno.' }); });
-app.listen(config.port, () => console.log(`Grupo Eleva running on ${config.port}`));
+app.listen(config.port, () => {
+  console.log(`Grupo Eleva running on ${config.port}`);
+  if (!config.panelPassword) console.warn('El panel está cerrado: define PANEL_PASSWORD para usarlo.');
+  void retryLeads();
+});
+setInterval(retryLeads, 5 * 60_000).unref();
